@@ -315,6 +315,9 @@ public class GvspReceiverTests
             receiver.ProcessPacket(BuildTrailerPacket(id, 1));
         }
 
+        // A short frame is given up on when the next frame starts.
+        receiver.ProcessPacket(BuildLeaderPacket(11, 4, 1));
+
         var warnings = logger.Entries.Where(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning).ToList();
         Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(10));
         Assert.That(warnings, Has.Count.EqualTo(1), "drops within the warning interval are summarized, not logged per frame");
@@ -454,5 +457,118 @@ public class GvspReceiverTests
 
         Assert.That(received, Is.Not.Null);
         Assert.That(received!.Data, Is.EqualTo(new byte[] { 1, 2, 3, 4, 5 }));
+    }
+
+    [TestCase(0x010C0004u, 4u, 6, TestName = "Mono10Packed occupies 12 bits per pixel")]
+    [TestCase(0x01100011u, 3u, 6, TestName = "BayerRG12 occupies 16 bits per pixel")]
+    [TestCase(0x0210001Fu, 3u, 6, TestName = "YUV422_8_UYVY occupies 16 bits per pixel")]
+    public void ProcessPacket_FrameSizeComesFromBitsPerPixel(uint pixelFormat, uint sizeX, int expectedBytes)
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        // One byte short: must be treated as incomplete.
+        var data = Pattern(expectedBytes, 5);
+        receiver.ProcessPacket(BuildLeaderPacket(1, sizeX, 1, pixelFormat));
+        receiver.ProcessPacket(BuildPayloadPacket(1, 1, data[..(expectedBytes - 1)]));
+        receiver.ProcessPacket(BuildTrailerPacket(1, 1));
+
+        // Exactly the expected size: delivered whole.
+        receiver.ProcessPacket(BuildLeaderPacket(2, sizeX, 1, pixelFormat));
+        receiver.ProcessPacket(BuildPayloadPacket(2, 1, data));
+        receiver.ProcessPacket(BuildTrailerPacket(2, 1));
+
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(1));
+        Assert.That(frames, Has.Count.EqualTo(1));
+        Assert.That(frames[0].Data, Is.EqualTo(data));
+    }
+
+    [Test]
+    public void ProcessPacket_MorePayloadThanLeaderDescribes_IsNeverDeliveredTruncated()
+    {
+        var logger = new CapturingLogger();
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport(), logger);
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        // The leader describes 4 bytes but the camera sends 6.
+        var data = new byte[] { 1, 2, 3, 4, 5, 6 };
+        for (ushort id = 1; id <= 3; id++)
+        {
+            receiver.ProcessPacket(BuildLeaderPacket(id, 4, 1));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 1, data[..3]));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 2, data[3..]));
+            receiver.ProcessPacket(BuildTrailerPacket(id, 1));
+        }
+
+        // The first frame exposes the mismatch and is dropped; later frames keep every byte.
+        Assert.That(frames.Select(f => f.FrameId), Is.EqualTo(new ushort[] { 2, 3 }));
+        Assert.That(frames.Select(f => f.Data), Has.All.EqualTo(data));
+        Assert.That(
+            logger.Entries.Count(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning && e.Message.Contains("more payload")),
+            Is.EqualTo(1));
+    }
+
+    [Test]
+    public void ProcessPacket_TrailerArrivesBeforeLastPayload_CompletesWhenPayloadArrives()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        var image = Pattern(250, 4); // packets of 100, 100, 50
+        receiver.ProcessPacket(BuildLeaderPacket(1, 250, 1));
+        receiver.ProcessPacket(BuildPayloadPacket(1, 1, image[..100]));
+        receiver.ProcessPacket(BuildPayloadPacket(1, 2, image[100..200]));
+        receiver.ProcessPacket(BuildTrailerPacket(1, 1));
+        Assert.That(frames, Is.Empty);
+
+        receiver.ProcessPacket(BuildPayloadPacket(1, 3, image[200..]));
+
+        Assert.That(frames, Has.Count.EqualTo(1));
+        Assert.That(frames[0].Data, Is.EqualTo(image));
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(0));
+
+        // A later frame is unaffected.
+        SendFrame(receiver, 2, image, 100);
+        Assert.That(frames, Has.Count.EqualTo(2));
+    }
+
+    [Test]
+    public void ProcessPacket_PayloadStillMissingWhenNextFrameStarts_CountsFrameIncompleteOnce()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        var image = Pattern(250, 4);
+        SendFrame(receiver, 1, image, 100, new[] { 0, 1 });
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(0), "the frame waits for a late packet until the next frame starts");
+
+        receiver.ProcessPacket(BuildLeaderPacket(2, 250, 1));
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(1));
+
+        // The missing packet turning up now must not resurrect the frame.
+        receiver.ProcessPacket(BuildPayloadPacket(1, 3, image[200..]));
+        Assert.That(frames, Is.Empty);
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void FrameCompleted_HandlerThrows_FrameIsStillDelivered()
+    {
+        var logger = new CapturingLogger();
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport(), logger);
+        var frames = new List<GvspFrame>();
+        receiver.FrameCompleted += (_, _) => throw new InvalidOperationException("handler bug");
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        var image = Pattern(250, 6);
+        SendFrame(receiver, 1, image, 100);
+
+        Assert.That(frames, Has.Count.EqualTo(1));
+        Assert.That(frames[0].Data, Is.EqualTo(image));
+        Assert.That(logger.Entries.Any(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Error), Is.True);
     }
 }

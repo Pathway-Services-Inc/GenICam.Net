@@ -10,8 +10,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `GvspStreamSession` accepts an optional `ILogger<GvspReceiver>` so frame-reassembly diagnostics reach the caller's log. Previously the receiver always used a `NullLogger`, so frames dropped to packet loss were discarded silently.
 - `GvspReceiver` and `GvspStreamSession` expose `CompletedFrameCount`, `IncompleteFrameCount` (trailer arrived, payload short) and `AbandonedFrameCount` (trailer never arrived).
+- `KeepLatestFrameOnly` and `TakeLatestFrame()` on `GvspReceiver` and `GvspStreamSession`. In this mode `FrameReceived` is not raised; the receiver holds only the newest complete frame until it is taken and reuses the buffer of any frame that is superseded first, so a free-running camera whose frames are mostly unused creates no garbage. `ReplacedFrameCount` counts the superseded frames.
+- `FrameCompleted` event carrying a `GvspFrameInfo` (frame ID, timestamp, format, size, data length) for every reassembled frame in either delivery mode.
 
 ### Changed
+
+- **Breaking for implementers of `IGvspStreamSession`:** the interface now includes `FrameCompleted`, `KeepLatestFrameOnly`, `TakeLatestFrame()`, `CompletedFrameCount`, `IncompleteFrameCount`, `AbandonedFrameCount` and `ReplacedFrameCount`.
+- `GvspStreamSession` receives on a dedicated above-normal-priority thread with its own socket instead of an async loop over `IUdpTransport`. `FrameReceived`, `FrameCompleted` and `PacketStatsUpdated` handlers run on that thread and must return quickly. The private `_streamTransport` field no longer exists; code that reached it by reflection to enlarge the receive buffer can be removed (the session sets a 64 MB buffer itself).
+- Image payloads are copied straight into a pooled frame-sized buffer as packets arrive, so receiving allocates nothing per packet. The frame size is computed from the bits-per-pixel field of the pixel format code, which covers every standard format. Non-image payloads and vendor-specific formats are still reassembled from per-packet copies, and an information message is logged once when that happens.
+- A frame whose trailer arrives before its last payload packets is completed when those packets arrive, instead of being dropped. A frame still short when the next frame starts is then counted as incomplete, so `IncompleteFrameCount` can lag by one frame.
+- A persistent socket error is logged once and the receive loop backs off instead of retrying continuously.
+
+### Fixed
+
+- Mono10Packed frames were sized at 10 bits per pixel; the format occupies 12.
+- Packet counters no longer overflow after about 2.1 billion packets, which had made `PacketStatsUpdated` fire for every packet. Each `GvspPacketStats` value now rolls over to 0 after `int.MaxValue` instead of going negative; the counters roll over independently.
+- An exception from a `FrameCompleted` handler no longer prevents `FrameReceived` for that frame.
 
 - Dropped-frame warnings are summarized at most once every 5 seconds instead of one warning per dropped frame. Abandoned frames (missing trailer) are now included in the warning; previously they were logged only at Debug level. Per-frame details remain at Debug level.
 

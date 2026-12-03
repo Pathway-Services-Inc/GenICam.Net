@@ -52,6 +52,8 @@ public class GvspReceiver : IDisposable
     private long _lastDropWarningTick = long.MinValue;
     private long _incompleteSinceWarning;
     private long _abandonedSinceWarning;
+    private bool _directCopyDisabled;
+    private bool _chunkPathLogged;
 
     /// <summary>
     /// Raised when a complete frame has been reassembled. Not raised while
@@ -195,12 +197,28 @@ public class GvspReceiver : IDisposable
 
         var leader = GvspImageLeader.FromBytes(leaderPayload);
 
+        // A new frame is starting, so the late packets that frames with a trailer
+        // were still waiting for are not coming.
+        DropFramesAwaitingLatePackets();
+
         // A repeated leader for a block that is still pending restarts that block.
         if (_pendingFrames.Remove(header.BlockId, out var previous))
             Recycle(previous);
 
+        var expectedLength = GetExpectedPayloadLength(leader);
+        var copyDirectly = expectedLength is not null && !_directCopyDisabled;
+        if (!copyDirectly && !_chunkPathLogged)
+        {
+            _chunkPathLogged = true;
+            _logger.LogInformation(
+                "GVSP frames are being reassembled from per-packet copies, which is slower and allocates per packet: {Reason} (payload type {PayloadType}, pixel format 0x{PixelFormat:X8})",
+                expectedLength is null ? "the frame size cannot be computed from the leader" : "an earlier frame carried more data than its leader described",
+                leader.PayloadType,
+                leader.PixelFormat);
+        }
+
         var assembly = _assemblyPool.Count > 0 ? _assemblyPool.Pop() : new FrameAssembly();
-        assembly.Begin(header.BlockId, ++_nextSequence, leader, GetExpectedPayloadLength(leader));
+        assembly.Begin(header.BlockId, ++_nextSequence, leader, expectedLength, copyDirectly);
         _pendingFrames[header.BlockId] = assembly;
         TrimPendingFrames();
     }
@@ -211,18 +229,43 @@ public class GvspReceiver : IDisposable
             return;
 
         var payload = packetData[GvspConstants.GenericHeaderSize..];
-        if (assembly.ExpectedLength is null)
+        if (!assembly.CopyDirectly)
         {
-            // Unknown total size (non-image payload or unrecognized pixel format):
-            // keep the individual chunks and join them when the trailer arrives.
+            // Total size unknown or untrustworthy: keep the individual chunks and
+            // join them when the trailer arrives.
             assembly.Chunks ??= [];
             if (!assembly.Chunks.ContainsKey(header.PacketId))
                 assembly.Chunks.Add(header.PacketId, payload.ToArray());
             return;
         }
 
-        assembly.Buffer ??= RentBuffer(assembly.ExpectedLength.Value);
+        var expectedLength = assembly.ExpectedLength!.Value;
+        assembly.Buffer ??= RentBuffer(expectedLength);
         assembly.AddPacket(header.PacketId, payload);
+
+        if (assembly.Overflowed)
+        {
+            // The camera sent more than the leader's dimensions and pixel format
+            // account for. Cutting the frame to the computed size would silently lose
+            // data, so this frame is dropped and later frames keep every byte.
+            if (!_directCopyDisabled)
+            {
+                _directCopyDisabled = true;
+                _logger.LogWarning(
+                    "Frame {FrameId} carries more payload than the {Expected} bytes its leader describes ({SizeX}x{SizeY}, pixel format 0x{PixelFormat:X8}); dropping it and reassembling later frames from per-packet copies",
+                    assembly.BlockId,
+                    expectedLength,
+                    assembly.Leader.SizeX,
+                    assembly.Leader.SizeY,
+                    assembly.Leader.PixelFormat);
+            }
+        }
+        else if (assembly.TrailerSeen && assembly.ReceivedBytes >= expectedLength)
+        {
+            // The packet the trailer overtook has arrived.
+            _pendingFrames.Remove(header.BlockId);
+            TryCompleteFrame(assembly);
+        }
     }
 
     private void ProcessTrailer(GvspHeader header, ReadOnlySpan<byte> packetData)
@@ -233,8 +276,44 @@ public class GvspReceiver : IDisposable
         if (packetData.Length < GvspConstants.GenericHeaderSize + GvspConstants.ImageTrailerPayloadSize)
             return;
 
+        if (assembly.CopyDirectly && assembly.IsValid && assembly.ReceivedBytes < assembly.ExpectedLength)
+        {
+            // Payload is still missing. The network may have delivered the trailer
+            // ahead of the last payload packets, so keep the frame until the next
+            // frame starts before giving up on it.
+            assembly.TrailerSeen = true;
+            return;
+        }
+
         _pendingFrames.Remove(header.BlockId);
         TryCompleteFrame(assembly);
+    }
+
+    // Reports as incomplete every frame whose trailer arrived before all of its payload.
+    private void DropFramesAwaitingLatePackets()
+    {
+        while (true)
+        {
+            FrameAssembly? stale = null;
+            foreach (var candidate in _pendingFrames.Values)
+            {
+                if (candidate.TrailerSeen)
+                {
+                    stale = candidate;
+                    break;
+                }
+            }
+
+            if (stale is null)
+                return;
+
+            _pendingFrames.Remove(stale.BlockId);
+            var blockId = stale.BlockId;
+            var received = stale.ReceivedBytes;
+            var expected = stale.ExpectedLength ?? 0;
+            Recycle(stale);
+            ReportIncomplete(blockId, received, expected);
+        }
     }
 
     private void TrimPendingFrames()
@@ -295,8 +374,9 @@ public class GvspReceiver : IDisposable
     private void TryCompleteFrame(FrameAssembly assembly)
     {
         byte[] frameData;
-        if (assembly.ExpectedLength is { } expectedLength)
+        if (assembly.CopyDirectly)
         {
+            var expectedLength = assembly.ExpectedLength!.Value;
             if (!assembly.IsValid || assembly.ReceivedBytes < expectedLength)
             {
                 var received = assembly.ReceivedBytes;
@@ -313,6 +393,13 @@ public class GvspReceiver : IDisposable
         else
         {
             frameData = JoinChunks(assembly.Chunks);
+            if (assembly.ExpectedLength is { } expectedLength && frameData.Length < expectedLength)
+            {
+                var blockId = assembly.BlockId;
+                Recycle(assembly);
+                ReportIncomplete(blockId, frameData.Length, expectedLength);
+                return;
+            }
         }
 
         var leader = assembly.Leader;
@@ -356,7 +443,15 @@ public class GvspReceiver : IDisposable
             }
         }
 
-        FrameCompleted?.Invoke(this, new GvspFrameInfo(frame.FrameId, frame.Timestamp, frame.PixelFormat, frame.SizeX, frame.SizeY, frameData.Length));
+        // A failing metadata handler must not cost the frame itself.
+        try
+        {
+            FrameCompleted?.Invoke(this, new GvspFrameInfo(frame.FrameId, frame.Timestamp, frame.PixelFormat, frame.SizeX, frame.SizeY, frameData.Length));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "A FrameCompleted handler threw for frame {FrameId}", frame.FrameId);
+        }
 
         if (!keepLatestOnly)
             FrameReceived?.Invoke(this, frame);
@@ -429,22 +524,18 @@ public class GvspReceiver : IDisposable
         if (leader.PayloadType != GvspPayloadType.Image)
             return null;
 
-        var pixelCount = checked((long)leader.SizeX * leader.SizeY);
-        var imageBytes = leader.PixelFormat switch
-        {
-            0x01080001 or 0x01080008 or 0x01080009 or 0x0108000A or 0x0108000B => pixelCount,
-            0x01100003 or 0x01100005 or 0x01100007 => pixelCount * 2,
-            0x010C0004 => (pixelCount * 10 + 7) / 8,
-            0x010C0006 => (pixelCount * 12 + 7) / 8,
-            0x02180014 or 0x02180015 => pixelCount * 3,
-            0x02200016 or 0x02200017 => pixelCount * 4,
-            _ => (long?)null,
-        };
-
-        if (imageBytes is null)
+        // A standard pixel format code is 0xCCBBNNNN: CC is 0x01 (mono) or 0x02
+        // (colour), BB is the number of bits each pixel occupies in the stream. That
+        // covers every standard format, packed ones included (Mono10Packed occupies
+        // 12 bits). Vendor-specific codes (top bit set) do not follow the layout.
+        var colorSpace = leader.PixelFormat >> 24;
+        var bitsPerPixel = (leader.PixelFormat >> 16) & 0xFF;
+        if (colorSpace is not (0x01 or 0x02) || bitsPerPixel is 0 or > 64)
             return null;
 
-        var total = imageBytes.Value + ((long)leader.PaddingX * leader.SizeY) + ((long)leader.PaddingY * leader.SizeX);
+        var pixelCount = checked((long)leader.SizeX * leader.SizeY);
+        var imageBytes = (pixelCount * bitsPerPixel + 7) / 8;
+        var total = imageBytes + ((long)leader.PaddingX * leader.SizeY) + ((long)leader.PaddingY * leader.SizeX);
 
         // An empty or absurdly large frame cannot use a preallocated buffer; fall back to chunk joining.
         return total is > 0 and <= int.MaxValue / 2 ? total : null;
@@ -487,12 +578,24 @@ public class GvspReceiver : IDisposable
         /// <summary>False once the packets seen cannot belong to one consistently sized frame.</summary>
         public bool IsValid { get; private set; }
 
-        public void Begin(ushort blockId, long sequence, GvspImageLeader leader, long? expectedLength)
+        /// <summary>True when packets are copied straight into <see cref="Buffer"/>; false when they are kept as <see cref="Chunks"/>.</summary>
+        public bool CopyDirectly { get; private set; }
+
+        /// <summary>True once the trailer has arrived while payload was still missing.</summary>
+        public bool TrailerSeen { get; set; }
+
+        /// <summary>True once a packet did not fit in the size computed from the leader.</summary>
+        public bool Overflowed { get; private set; }
+
+        public void Begin(ushort blockId, long sequence, GvspImageLeader leader, long? expectedLength, bool copyDirectly)
         {
             BlockId = blockId;
             Sequence = sequence;
             Leader = leader;
             ExpectedLength = expectedLength;
+            CopyDirectly = copyDirectly;
+            TrailerSeen = false;
+            Overflowed = false;
             Buffer = null;
             Chunks = null;
             ReceivedBytes = 0;
@@ -545,15 +648,20 @@ public class GvspReceiver : IDisposable
             }
 
             var offset = (long)(packetId - 1) * _packetSize;
-            if (offset >= buffer.Length)
+            if (offset + payload.Length > buffer.Length)
+            {
+                // More data than the leader accounts for: the computed size is wrong
+                // for this stream, and the frame must not be delivered cut short.
+                Overflowed = true;
+                IsValid = false;
                 return;
+            }
 
             if (!MarkReceived(packetId))
                 return;
 
-            // Bytes beyond the expected frame size (which a conforming camera never sends) are ignored.
-            var length = (int)Math.Min(payload.Length, buffer.Length - offset);
-            payload[..length].CopyTo(buffer.AsSpan((int)offset, length));
+            var length = payload.Length;
+            payload.CopyTo(buffer.AsSpan((int)offset, length));
             ReceivedBytes += length;
             if (++_packetCount == 1)
             {

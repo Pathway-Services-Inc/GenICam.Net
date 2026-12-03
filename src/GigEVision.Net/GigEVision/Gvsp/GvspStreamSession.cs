@@ -22,6 +22,11 @@ public sealed class GvspStreamSession : IGvspStreamSession
     /// <summary>Largest possible UDP datagram.</summary>
     private const int MaxDatagramBytes = 65536;
 
+    /// <summary>Consecutive socket errors tolerated before the receive loop pauses between attempts.</summary>
+    private const int MaxErrorsBeforeBackoff = 10;
+
+    private const int ErrorBackoffMs = 50;
+
     private readonly ILogger<GvspStreamSession> _logger;
     private readonly ILogger<GvspReceiver> _receiverLogger;
     private readonly object _lifecycleSync = new();
@@ -190,6 +195,8 @@ public sealed class GvspStreamSession : IGvspStreamSession
     private void ReceiveLoop(Socket socket, GvspReceiver receiver, PacketCounters counters, int port)
     {
         var buffer = GC.AllocateUninitializedArray<byte>(MaxDatagramBytes, pinned: true);
+        var consecutiveErrors = 0;
+        var lastError = SocketError.Success;
         try
         {
             while (true)
@@ -204,7 +211,18 @@ public sealed class GvspStreamSession : IGvspStreamSession
                             break;
 
                         // E.g. a datagram larger than the buffer, or an ICMP error
-                        // surfaced on the socket: skip it and keep receiving.
+                        // surfaced on the socket: skip it and keep receiving. An error
+                        // that persists would otherwise spin this thread, so log each
+                        // new error once and back off while it lasts.
+                        consecutiveErrors++;
+                        if (error != lastError)
+                        {
+                            lastError = error;
+                            _logger.LogWarning("GVSP socket on port {Port} reported {Error}; continuing to receive", port, error);
+                        }
+
+                        if (consecutiveErrors >= MaxErrorsBeforeBackoff)
+                            Thread.Sleep(ErrorBackoffMs);
                         continue;
                     }
                 }
@@ -212,6 +230,9 @@ public sealed class GvspStreamSession : IGvspStreamSession
                 {
                     break;
                 }
+
+                consecutiveErrors = 0;
+                lastError = SocketError.Success;
 
                 var packet = new ReadOnlySpan<byte>(buffer, 0, length);
                 var count = counters.Count(packet);
@@ -288,23 +309,33 @@ public sealed class GvspStreamSession : IGvspStreamSession
     public void Dispose() => Stop();
 
     /// <summary>Per-start packet counters, written only by the receive thread.</summary>
+    /// <remarks>
+    /// Counted in 64 bits: a camera sends about 10,000 packets a second, which would
+    /// overflow 32 bits within days. <see cref="GvspPacketStats"/> reports 32-bit
+    /// values, so each value in a snapshot rolls over to 0 after <see cref="int.MaxValue"/>
+    /// and never goes negative. Each counter rolls over on its own, so around a
+    /// rollover the per-type counts need not add up to the total.
+    /// </remarks>
     private sealed class PacketCounters
     {
-        private int _receivedPacketCount;
-        private int _leaderCount;
-        private int _trailerCount;
-        private int _payloadCount;
-        private int _otherCount;
+        private long _receivedPacketCount;
+        private long _leaderCount;
+        private long _trailerCount;
+        private long _payloadCount;
+        private long _otherCount;
 
         public GvspPacketStats Snapshot() => new(
-            Volatile.Read(ref _receivedPacketCount),
-            Volatile.Read(ref _leaderCount),
-            Volatile.Read(ref _payloadCount),
-            Volatile.Read(ref _trailerCount),
-            Volatile.Read(ref _otherCount));
+            Wrap(Volatile.Read(ref _receivedPacketCount)),
+            Wrap(Volatile.Read(ref _leaderCount)),
+            Wrap(Volatile.Read(ref _payloadCount)),
+            Wrap(Volatile.Read(ref _trailerCount)),
+            Wrap(Volatile.Read(ref _otherCount)));
+
+        // 0 .. int.MaxValue, then 0 again.
+        internal static int Wrap(long value) => (int)(value % ((long)int.MaxValue + 1));
 
         /// <summary>Counts one packet and returns the total received so far.</summary>
-        public int Count(ReadOnlySpan<byte> packet)
+        public long Count(ReadOnlySpan<byte> packet)
         {
             if (packet.Length < GvspConstants.GenericHeaderSize)
             {
