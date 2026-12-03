@@ -12,14 +12,30 @@ namespace GenICam.Net.GigEVision.Gvsp;
 public sealed class GvspStreamSession : IGvspStreamSession
 {
     private readonly ILogger<GvspStreamSession> _logger;
+    private readonly ILogger<GvspReceiver> _receiverLogger;
     private CountingUdpTransport? _streamTransport;
     private GvspReceiver? _receiver;
     private CancellationTokenSource? _cts;
 
-    public GvspStreamSession(ILogger<GvspStreamSession>? logger = null)
+    /// <param name="logger">Logger for session lifecycle and packet diagnostics.</param>
+    /// <param name="receiverLogger">
+    /// Logger for frame reassembly, including dropped-frame warnings. Without one,
+    /// frames lost to packet loss are discarded silently.
+    /// </param>
+    public GvspStreamSession(ILogger<GvspStreamSession>? logger = null, ILogger<GvspReceiver>? receiverLogger = null)
     {
         _logger = logger ?? NullLogger<GvspStreamSession>.Instance;
+        _receiverLogger = receiverLogger ?? NullLogger<GvspReceiver>.Instance;
     }
+
+    /// <summary>Frames reassembled completely since the last <see cref="Start"/>; 0 after <see cref="Stop"/>.</summary>
+    public long CompletedFrameCount => _receiver?.CompletedFrameCount ?? 0;
+
+    /// <summary>Frames dropped since the last <see cref="Start"/> because payload packets were lost; 0 after <see cref="Stop"/>.</summary>
+    public long IncompleteFrameCount => _receiver?.IncompleteFrameCount ?? 0;
+
+    /// <summary>Frames dropped since the last <see cref="Start"/> because their trailer never arrived; 0 after <see cref="Stop"/>.</summary>
+    public long AbandonedFrameCount => _receiver?.AbandonedFrameCount ?? 0;
 
     public event EventHandler<GvspFrame>? FrameReceived;
 
@@ -53,7 +69,7 @@ public sealed class GvspStreamSession : IGvspStreamSession
         LocalPort = ((IPEndPoint)udpClient.Client.LocalEndPoint!).Port;
 
         _streamTransport = new CountingUdpTransport(new UdpTransportAdapter(udpClient), OnUdpPacketReceived);
-        _receiver = new GvspReceiver(_streamTransport);
+        _receiver = new GvspReceiver(_streamTransport, _receiverLogger);
         _receiver.FrameReceived += OnFrameReceived;
 
         IsStreaming = true;

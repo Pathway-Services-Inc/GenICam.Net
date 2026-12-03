@@ -262,4 +262,62 @@ public class GvspReceiverTests
         Assert.That(frames[1].FrameId, Is.EqualTo(2));
         Assert.That(frames[1].Data, Is.EqualTo(new byte[] { 0x22, 0x33, 0x44 }));
     }
+
+    private sealed class CapturingLogger : Microsoft.Extensions.Logging.ILogger<GvspReceiver>
+    {
+        public List<(Microsoft.Extensions.Logging.LogLevel Level, string Message)> Entries { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Entries.Add((logLevel, formatter(state, exception)));
+    }
+
+    [Test]
+    public void ProcessPacket_CountsCompletedIncompleteAndAbandonedFrames()
+    {
+        var transport = new Tests.GigEVision.Gvcp.FakeUdpTransport();
+        using var receiver = new GvspReceiver(transport);
+
+        // Complete frame.
+        receiver.ProcessPacket(BuildLeaderPacket(1, 2, 1));
+        receiver.ProcessPacket(BuildPayloadPacket(1, 1, new byte[] { 0x11, 0x12 }));
+        receiver.ProcessPacket(BuildTrailerPacket(1, 1));
+
+        // Short payload: trailer arrives but a payload packet was lost.
+        receiver.ProcessPacket(BuildLeaderPacket(2, 4, 1));
+        receiver.ProcessPacket(BuildPayloadPacket(2, 1, new byte[] { 0x22 }));
+        receiver.ProcessPacket(BuildTrailerPacket(2, 1));
+
+        // Frame 3 never gets a trailer; leaders for frames 4-7 push it out of the pending window.
+        receiver.ProcessPacket(BuildLeaderPacket(3, 2, 1));
+        for (ushort id = 4; id <= 7; id++)
+            receiver.ProcessPacket(BuildLeaderPacket(id, 2, 1));
+
+        Assert.That(receiver.CompletedFrameCount, Is.EqualTo(1));
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(1));
+        Assert.That(receiver.AbandonedFrameCount, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void ProcessPacket_RepeatedDrops_LogsOneSummarizedWarning()
+    {
+        var transport = new Tests.GigEVision.Gvcp.FakeUdpTransport();
+        var logger = new CapturingLogger();
+        using var receiver = new GvspReceiver(transport, logger);
+
+        for (ushort id = 1; id <= 10; id++)
+        {
+            receiver.ProcessPacket(BuildLeaderPacket(id, 4, 1));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 1, new byte[] { 0x01 }));
+            receiver.ProcessPacket(BuildTrailerPacket(id, 1));
+        }
+
+        var warnings = logger.Entries.Where(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning).ToList();
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(10));
+        Assert.That(warnings, Has.Count.EqualTo(1), "drops within the warning interval are summarized, not logged per frame");
+        Assert.That(warnings[0].Message, Does.Contain("Dropped 1 incomplete frame(s)"));
+    }
 }

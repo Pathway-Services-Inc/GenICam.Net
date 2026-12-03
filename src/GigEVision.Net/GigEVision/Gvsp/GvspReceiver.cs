@@ -21,12 +21,37 @@ public class GvspReceiver : IDisposable
 {
     private const int MaxPendingFrames = 4;
 
+    /// <summary>
+    /// Minimum time between dropped-frame warnings. A stream that loses packets can
+    /// drop every frame, so warnings are summarized rather than logged per frame.
+    /// </summary>
+    private const long DropWarningIntervalMs = 5000;
+
     private readonly IUdpTransport _transport;
     private readonly ILogger<GvspReceiver> _logger;
     private readonly Dictionary<ushort, FrameAssembly> _pendingFrames = new();
 
+    private long _completedFrameCount;
+    private long _incompleteFrameCount;
+    private long _abandonedFrameCount;
+    private long _lastDropWarningTick = long.MinValue;
+    private long _incompleteSinceWarning;
+    private long _abandonedSinceWarning;
+
     /// <summary>Raised when a complete frame has been reassembled.</summary>
     public event EventHandler<GvspFrame>? FrameReceived;
+
+    /// <summary>Frames reassembled completely and raised through <see cref="FrameReceived"/>.</summary>
+    public long CompletedFrameCount => Interlocked.Read(ref _completedFrameCount);
+
+    /// <summary>Frames whose trailer arrived but whose payload was short (lost payload packets).</summary>
+    public long IncompleteFrameCount => Interlocked.Read(ref _incompleteFrameCount);
+
+    /// <summary>
+    /// Frames abandoned because their trailer never arrived before newer frames
+    /// pushed them out of the pending-frame window (lost trailer or a burst of loss).
+    /// </summary>
+    public long AbandonedFrameCount => Interlocked.Read(ref _abandonedFrameCount);
 
     /// <summary>
     /// Creates a new GVSP receiver.
@@ -145,10 +170,38 @@ public class GvspReceiver : IDisposable
 
         if (_pendingFrames.Remove(oldest.BlockId))
         {
+            Interlocked.Increment(ref _abandonedFrameCount);
+            _abandonedSinceWarning++;
             _logger.LogDebug(
                 "Dropping incomplete frame {FrameId}: pending frame limit exceeded",
                 oldest.BlockId);
+            WarnDroppedFramesIfDue($"frame {oldest.BlockId} never received its trailer");
         }
+    }
+
+    // Summarizes drops at most once per DropWarningIntervalMs. Only called from the
+    // receive loop, so the since-warning counters need no locking.
+    private void WarnDroppedFramesIfDue(string latest)
+    {
+        var now = Environment.TickCount64;
+        if (_lastDropWarningTick != long.MinValue && now - _lastDropWarningTick < DropWarningIntervalMs)
+            return;
+
+        var elapsed = _lastDropWarningTick == long.MinValue ? (long?)null : now - _lastDropWarningTick;
+        _lastDropWarningTick = now;
+
+        _logger.LogWarning(
+            "Dropped {Incomplete} incomplete frame(s) (short payload) and {Abandoned} frame(s) missing their trailer {Window}; latest: {Latest}. Totals: {Completed} completed, {TotalIncomplete} incomplete, {TotalAbandoned} abandoned",
+            _incompleteSinceWarning,
+            _abandonedSinceWarning,
+            elapsed is null ? "since the stream started" : $"in the last {elapsed.Value / 1000.0:0.0} s",
+            latest,
+            CompletedFrameCount,
+            IncompleteFrameCount,
+            AbandonedFrameCount);
+
+        _incompleteSinceWarning = 0;
+        _abandonedSinceWarning = 0;
     }
 
     private void TryCompleteFrame(FrameAssembly assembly)
@@ -168,8 +221,11 @@ public class GvspReceiver : IDisposable
         var expectedLength = GetExpectedPayloadLength(assembly.Leader);
         if (expectedLength is not null && frameData.Length < expectedLength.Value)
         {
-            _logger.LogWarning("Dropping incomplete frame {FrameId}: payload {Actual} < {Expected} bytes",
+            Interlocked.Increment(ref _incompleteFrameCount);
+            _incompleteSinceWarning++;
+            _logger.LogDebug("Dropping incomplete frame {FrameId}: payload {Actual} < {Expected} bytes",
                 assembly.BlockId, frameData.Length, expectedLength.Value);
+            WarnDroppedFramesIfDue($"frame {assembly.BlockId} payload {frameData.Length} < {expectedLength.Value} bytes");
             return;
         }
 
@@ -189,6 +245,7 @@ public class GvspReceiver : IDisposable
         };
 
         _logger.LogDebug("Frame {FrameId} assembled: {SizeX}x{SizeY}, {DataLength} bytes", frame.FrameId, frame.SizeX, frame.SizeY, frameData.Length);
+        Interlocked.Increment(ref _completedFrameCount);
         FrameReceived?.Invoke(this, frame);
     }
 
