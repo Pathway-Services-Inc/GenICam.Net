@@ -320,4 +320,139 @@ public class GvspReceiverTests
         Assert.That(warnings, Has.Count.EqualTo(1), "drops within the warning interval are summarized, not logged per frame");
         Assert.That(warnings[0].Message, Does.Contain("Dropped 1 incomplete frame(s)"));
     }
+
+    private static byte[] Pattern(int length, int seed)
+    {
+        var data = new byte[length];
+        for (var i = 0; i < length; i++)
+            data[i] = (byte)(i * 31 + seed);
+        return data;
+    }
+
+    // Sends a (length x 1) Mono8 frame as packets of packetSize bytes, in the given packet order.
+    private static void SendFrame(GvspReceiver receiver, ushort blockId, byte[] image, int packetSize, IEnumerable<int>? order = null)
+    {
+        var packetCount = (image.Length + packetSize - 1) / packetSize;
+        receiver.ProcessPacket(BuildLeaderPacket(blockId, (uint)image.Length, 1));
+        foreach (var index in order ?? Enumerable.Range(0, packetCount))
+        {
+            var offset = index * packetSize;
+            var length = Math.Min(packetSize, image.Length - offset);
+            receiver.ProcessPacket(BuildPayloadPacket(blockId, (uint)(index + 1), image.AsSpan(offset, length).ToArray()));
+        }
+        receiver.ProcessPacket(BuildTrailerPacket(blockId, 1));
+    }
+
+    [Test]
+    public void ProcessPacket_ManyPacketsShuffled_ReassemblesExactly()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        GvspFrame? received = null;
+        receiver.FrameReceived += (_, frame) => received = frame;
+
+        var image = Pattern(10_007, 3); // not a multiple of the packet size: short final packet
+        var order = Enumerable.Range(0, 101).OrderBy(i => (i * 37) % 101).ToList();
+        SendFrame(receiver, 1, image, 100, order);
+
+        Assert.That(received, Is.Not.Null);
+        Assert.That(received!.Data, Is.EqualTo(image));
+    }
+
+    [Test]
+    public void ProcessPacket_ShortFinalPacketArrivesFirst_ReassemblesExactly()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        GvspFrame? received = null;
+        receiver.FrameReceived += (_, frame) => received = frame;
+
+        var image = Pattern(250, 9); // packets of 100, 100, 50
+        SendFrame(receiver, 1, image, 100, new[] { 2, 0, 1 });
+
+        Assert.That(received, Is.Not.Null);
+        Assert.That(received!.Data, Is.EqualTo(image));
+    }
+
+    [Test]
+    public void ProcessPacket_LostPacketInLargeFrame_DropsFrameAndNextFrameIsClean()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        var first = Pattern(1000, 1);
+        SendFrame(receiver, 1, first, 100, Enumerable.Range(0, 10).Where(i => i != 4));
+
+        // The dropped frame's buffer is reused; the next frame must not show its bytes.
+        var second = Pattern(1000, 77);
+        SendFrame(receiver, 2, second, 100);
+
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(1));
+        Assert.That(frames, Has.Count.EqualTo(1));
+        Assert.That(frames[0].Data, Is.EqualTo(second));
+    }
+
+    [Test]
+    public void ProcessPacket_DeliveredFramesDoNotShareBuffers()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        var images = Enumerable.Range(0, 6).Select(i => Pattern(500, i * 11)).ToList();
+        for (var i = 0; i < images.Count; i++)
+            SendFrame(receiver, (ushort)(i + 1), images[i], 64);
+
+        Assert.That(frames, Has.Count.EqualTo(images.Count));
+        for (var i = 0; i < images.Count; i++)
+            Assert.That(frames[i].Data, Is.EqualTo(images[i]), $"frame {i} was overwritten by a later frame");
+    }
+
+    [Test]
+    public void KeepLatestFrameOnly_HoldsNewestFrameAndDoesNotRaiseFrameReceived()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport()) { KeepLatestFrameOnly = true };
+        var raised = 0;
+        var completed = new List<GvspFrameInfo>();
+        receiver.FrameReceived += (_, _) => raised++;
+        receiver.FrameCompleted += (_, info) => completed.Add(info);
+
+        Assert.That(receiver.TakeLatestFrame(), Is.Null);
+
+        var images = Enumerable.Range(0, 5).Select(i => Pattern(300, i * 7)).ToList();
+        for (var i = 0; i < 3; i++)
+            SendFrame(receiver, (ushort)(i + 1), images[i], 64);
+
+        var taken = receiver.TakeLatestFrame();
+        Assert.That(taken, Is.Not.Null);
+        Assert.That(taken!.FrameId, Is.EqualTo(3));
+        Assert.That(taken.Data, Is.EqualTo(images[2]));
+        Assert.That(receiver.TakeLatestFrame(), Is.Null, "a frame is handed out once");
+
+        // Frames received after the take reuse buffers, but never the taken frame's.
+        SendFrame(receiver, 4, images[3], 64);
+        SendFrame(receiver, 5, images[4], 64);
+
+        Assert.That(taken.Data, Is.EqualTo(images[2]), "a taken frame must not be overwritten");
+        Assert.That(receiver.TakeLatestFrame()!.Data, Is.EqualTo(images[4]));
+        Assert.That(raised, Is.EqualTo(0));
+        Assert.That(completed.Select(c => c.FrameId), Is.EqualTo(new ushort[] { 1, 2, 3, 4, 5 }));
+        Assert.That(receiver.CompletedFrameCount, Is.EqualTo(5));
+        Assert.That(receiver.ReplacedFrameCount, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void ProcessPacket_UnknownPixelFormat_JoinsChunksInPacketOrder()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+        GvspFrame? received = null;
+        receiver.FrameReceived += (_, frame) => received = frame;
+
+        receiver.ProcessPacket(BuildLeaderPacket(1, 4, 1, pixelFormat: 0x7FFF0001));
+        receiver.ProcessPacket(BuildPayloadPacket(1, 2, new byte[] { 3, 4, 5 }));
+        receiver.ProcessPacket(BuildPayloadPacket(1, 1, new byte[] { 1, 2 }));
+        receiver.ProcessPacket(BuildTrailerPacket(1, 1));
+
+        Assert.That(received, Is.Not.Null);
+        Assert.That(received!.Data, Is.EqualTo(new byte[] { 1, 2, 3, 4, 5 }));
+    }
 }
