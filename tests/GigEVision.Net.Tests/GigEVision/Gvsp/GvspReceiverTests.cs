@@ -492,13 +492,14 @@ public class GvspReceiverTests
         var frames = new List<GvspFrame>();
         receiver.FrameReceived += (_, frame) => frames.Add(frame);
 
-        // The leader describes 4 bytes but the camera sends 6.
+        // The leader describes 4 bytes but the camera sends 6: a whole packet too many.
         var data = new byte[] { 1, 2, 3, 4, 5, 6 };
         for (ushort id = 1; id <= 3; id++)
         {
             receiver.ProcessPacket(BuildLeaderPacket(id, 4, 1));
-            receiver.ProcessPacket(BuildPayloadPacket(id, 1, data[..3]));
-            receiver.ProcessPacket(BuildPayloadPacket(id, 2, data[3..]));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 1, data[..2]));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 2, data[2..4]));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 3, data[4..]));
             receiver.ProcessPacket(BuildTrailerPacket(id, 1));
         }
 
@@ -508,6 +509,40 @@ public class GvspReceiverTests
         Assert.That(
             logger.Entries.Count(e => e.Level == Microsoft.Extensions.Logging.LogLevel.Warning && e.Message.Contains("more payload")),
             Is.EqualTo(1));
+    }
+
+    // Seen on a Teledyne DALSA Nano-C4030: the last payload packet is sent at the full
+    // packet size, zero-filled past the end of the image.
+    [TestCase(false, TestName = "Padded final packet, packets in order")]
+    [TestCase(true, TestName = "Padded final packet arrives first")]
+    public void ProcessPacket_FinalPacketPaddedPastImage_DeliversImageOnFastPath(bool finalPacketFirst)
+    {
+        var logger = new CapturingLogger();
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport(), logger);
+        var frames = new List<GvspFrame>();
+        receiver.FrameReceived += (_, frame) => frames.Add(frame);
+
+        var image = Pattern(250, 8); // packets of 100, 100, then 50 image bytes zero-filled to 100
+        var padded = image[200..].Concat(new byte[50]).ToArray();
+        for (ushort id = 1; id <= 2; id++)
+        {
+            receiver.ProcessPacket(BuildLeaderPacket(id, 250, 1));
+            if (finalPacketFirst)
+                receiver.ProcessPacket(BuildPayloadPacket(id, 3, padded));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 1, image[..100]));
+            receiver.ProcessPacket(BuildPayloadPacket(id, 2, image[100..200]));
+            if (!finalPacketFirst)
+                receiver.ProcessPacket(BuildPayloadPacket(id, 3, padded));
+            receiver.ProcessPacket(BuildTrailerPacket(id, 1));
+        }
+
+        Assert.That(frames, Has.Count.EqualTo(2));
+        Assert.That(frames.Select(f => f.Data), Has.All.EqualTo(image));
+        Assert.That(receiver.IncompleteFrameCount, Is.EqualTo(0));
+        Assert.That(
+            logger.Entries.Any(e => e.Level >= Microsoft.Extensions.Logging.LogLevel.Information),
+            Is.False,
+            "padding must not be reported as a size mismatch or switch the stream to per-packet copies");
     }
 
     [Test]

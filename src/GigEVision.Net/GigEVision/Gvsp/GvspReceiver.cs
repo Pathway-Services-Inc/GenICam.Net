@@ -636,22 +636,27 @@ public class GvspReceiver : IDisposable
                 {
                     // Move that packet to where the real packet size puts it.
                     var newOffset = (long)(_onlyPacketId - 1) * _packetSize;
-                    if (newOffset + _onlyPacketLength > buffer.Length)
+                    if (newOffset >= buffer.Length)
                     {
                         IsValid = false;
                         return;
                     }
 
-                    buffer.AsSpan((int)oldOffset, _onlyPacketLength).CopyTo(buffer.AsSpan((int)newOffset, _onlyPacketLength));
+                    // Its padding, if any, now falls past the end of the frame.
+                    var movedLength = (int)Math.Min(_onlyPacketLength, buffer.Length - newOffset);
+                    buffer.AsSpan((int)oldOffset, movedLength).CopyTo(buffer.AsSpan((int)newOffset, movedLength));
+                    ReceivedBytes -= _onlyPacketLength - movedLength;
+                    _onlyPacketLength = movedLength;
                     MarkReceived(_onlyPacketId);
                 }
             }
 
             var offset = (long)(packetId - 1) * _packetSize;
-            if (offset + payload.Length > buffer.Length)
+            if (offset >= buffer.Length)
             {
-                // More data than the leader accounts for: the computed size is wrong
-                // for this stream, and the frame must not be delivered cut short.
+                // A packet that starts beyond the frame: the camera is sending more
+                // image data than the leader accounts for, so the computed size is
+                // wrong for this stream and the frame must not be delivered cut short.
                 Overflowed = true;
                 IsValid = false;
                 return;
@@ -660,8 +665,13 @@ public class GvspReceiver : IDisposable
             if (!MarkReceived(packetId))
                 return;
 
-            var length = payload.Length;
-            payload.CopyTo(buffer.AsSpan((int)offset, length));
+            // Some cameras send every payload packet at the full packet size and
+            // zero-fill the final one past the end of the image. A Teledyne DALSA
+            // Nano-C4030 does: its 4112 x 2176 8-bit Bayer frame arrives as 999
+            // packets of 8964 bytes, the last holding 1640 image bytes and 7324
+            // zeros. The fill is not image data and is dropped.
+            var length = (int)Math.Min(payload.Length, buffer.Length - offset);
+            payload[..length].CopyTo(buffer.AsSpan((int)offset, length));
             ReceivedBytes += length;
             if (++_packetCount == 1)
             {
