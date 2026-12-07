@@ -25,6 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Mono10Packed frames were sized at 10 bits per pixel; the format occupies 12.
+- `MaskedIntReg` nodes in big-endian registers now number their bits from the most significant end, as GenApi specifies. A field written `LSB 31, MSB 16` (the low 16 bits of a 4-byte register, as `GevSCPSPacketSize` is in the GigE Vision bootstrap registers) used to throw "invalid bit range", and a single `Bit` was read from the wrong end of the register. **This changes the value read from any big-endian `Bit` or `LSB`/`MSB` field.** Little-endian registers are unchanged.
+- Writing a `MaskedIntReg` now changes only the node's own bits: the register is read, the field replaced, and the result written back. Previously the unshifted value overwrote the whole register, clearing every other field in it. A value too large for the field throws `ArgumentOutOfRangeException`.
 - Packet counters no longer overflow after about 2.1 billion packets, which had made `PacketStatsUpdated` fire for every packet. Each `GvspPacketStats` value now rolls over to 0 after `int.MaxValue` instead of going negative; the counters roll over independently.
 - An exception from a `FrameCompleted` handler no longer prevents `FrameReceived` for that frame.
 

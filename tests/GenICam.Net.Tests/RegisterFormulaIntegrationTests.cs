@@ -102,7 +102,8 @@ public class RegisterFormulaIntegrationTests
 
         Assert.That(locked.Value, Is.EqualTo(0));
 
-        port.Data[0x81080] = new byte[] { 0, 0, 0, 8 };
+        // Bit 3 of a big-endian register is the fourth bit from the top.
+        port.Data[0x81080] = new byte[] { 0x10, 0, 0, 0 };
         nodeMap.Poll();
 
         Assert.That(locked.Value, Is.EqualTo(1));
