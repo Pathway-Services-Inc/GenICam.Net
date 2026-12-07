@@ -107,6 +107,22 @@ public sealed class GvspStreamSession : IGvspStreamSession
     /// </summary>
     public GvspFrame? TakeLatestFrame() => _receiver?.TakeLatestFrame();
 
+    /// <summary>
+    /// Gives a frame's <see cref="GvspFrame.Data"/> buffer back so a later frame can
+    /// be received into it instead of into a new array. Use it for frames that were
+    /// taken or delivered and then discarded without being used; with every discarded
+    /// buffer returned, receiving allocates nothing per frame. Nothing may read or
+    /// write the buffer after this call. Does nothing while the session is stopped.
+    /// Safe to call from any thread.
+    /// </summary>
+    /// <param name="buffer">The <see cref="GvspFrame.Data"/> array of a frame this
+    /// session produced.</param>
+    public void RecycleBuffer(byte[] buffer)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        _receiver?.RecycleBuffer(buffer);
+    }
+
     public int Start(int streamPort = 0)
     {
         lock (_lifecycleSync)

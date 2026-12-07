@@ -43,6 +43,11 @@ public class GvspReceiver : IDisposable
     private readonly Stack<byte[]> _bufferPool = new();
     private readonly object _latestSync = new();
 
+    // Buffers handed back through RecycleBuffer. Callers return them from other
+    // threads, so unlike _bufferPool (receive thread only) this one is locked.
+    private readonly Stack<byte[]> _recycledBuffers = new();
+    private readonly object _recycledSync = new();
+
     private GvspFrame? _latestFrame;
     private long _nextSequence;
     private long _completedFrameCount;
@@ -127,6 +132,35 @@ public class GvspReceiver : IDisposable
             var frame = _latestFrame;
             _latestFrame = null;
             return frame;
+        }
+    }
+
+    /// <summary>
+    /// Gives a frame's <see cref="GvspFrame.Data"/> buffer back so a later frame can
+    /// be received into it instead of into a new array. Use it for frames that were
+    /// taken or delivered and then discarded without being used, for example by a
+    /// consumer that keeps the last few frames and uses only some of them: with
+    /// every discarded buffer returned, receiving allocates nothing per frame.
+    /// Safe to call from any thread.
+    /// </summary>
+    /// <remarks>
+    /// The caller gives up the buffer: nothing may read or write it after this call,
+    /// because the next frame may be written into it at any moment. A buffer that is
+    /// not the size the stream currently needs, or that arrives when enough are
+    /// already waiting, is simply dropped.
+    /// </remarks>
+    /// <param name="buffer">The <see cref="GvspFrame.Data"/> array of a frame this
+    /// receiver produced.</param>
+    public void RecycleBuffer(byte[] buffer)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        if (buffer.Length == 0)
+            return;
+
+        lock (_recycledSync)
+        {
+            if (_recycledBuffers.Count < MaxPooledBuffers)
+                _recycledBuffers.Push(buffer);
         }
     }
 
@@ -495,6 +529,16 @@ public class GvspReceiver : IDisposable
             var buffer = _bufferPool.Pop();
             if (buffer.Length == length)
                 return buffer;
+        }
+
+        lock (_recycledSync)
+        {
+            while (_recycledBuffers.Count > 0)
+            {
+                var buffer = _recycledBuffers.Pop();
+                if (buffer.Length == length)
+                    return buffer;
+            }
         }
 
         return new byte[length];

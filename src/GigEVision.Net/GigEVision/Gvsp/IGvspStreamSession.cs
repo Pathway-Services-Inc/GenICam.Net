@@ -54,6 +54,12 @@ public interface IGvspStreamSession : IDisposable
     /// </summary>
     GvspFrame? TakeLatestFrame();
 
+    /// <summary>
+    /// Gives a frame's <see cref="GvspFrame.Data"/> buffer back so a later frame can
+    /// be received into it. Nothing may read or write the buffer after this call.
+    /// </summary>
+    void RecycleBuffer(byte[] buffer);
+
     int Start(int streamPort = 0);
 
     void Stop();

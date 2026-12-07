@@ -443,6 +443,89 @@ public class GvspReceiverTests
         Assert.That(receiver.ReplacedFrameCount, Is.EqualTo(3));
     }
 
+    // A consumer that takes every frame and discards most of them unused must be
+    // able to run without the receiver allocating a buffer per frame.
+    [Test]
+    public void RecycleBuffer_TakenFrameGivenBack_NextFrameIsReceivedIntoItsBuffer()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport()) { KeepLatestFrameOnly = true };
+        var images = Enumerable.Range(0, 3).Select(i => Pattern(300, i * 7)).ToList();
+
+        SendFrame(receiver, 1, images[0], 64);
+        var first = receiver.TakeLatestFrame()!.Data;
+        receiver.RecycleBuffer(first);
+
+        SendFrame(receiver, 2, images[1], 64);
+        var second = receiver.TakeLatestFrame()!;
+
+        Assert.That(second.Data, Is.SameAs(first));
+        Assert.That(second.Data, Is.EqualTo(images[1]));
+    }
+
+    [Test]
+    public void RecycleBuffer_NotCalled_TakenFrameKeepsItsBuffer()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport()) { KeepLatestFrameOnly = true };
+        var images = Enumerable.Range(0, 2).Select(i => Pattern(300, i * 7)).ToList();
+
+        SendFrame(receiver, 1, images[0], 64);
+        var first = receiver.TakeLatestFrame()!;
+        SendFrame(receiver, 2, images[1], 64);
+        var second = receiver.TakeLatestFrame()!;
+
+        Assert.That(second.Data, Is.Not.SameAs(first.Data));
+        Assert.That(first.Data, Is.EqualTo(images[0]));
+    }
+
+    // The frame size changes when the camera is reconfigured; a buffer of the old
+    // size must not be used for a frame of the new size.
+    [Test]
+    public void RecycleBuffer_BufferOfAnotherSize_IsNotUsed()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport()) { KeepLatestFrameOnly = true };
+        var small = Pattern(200, 3);
+        var large = Pattern(300, 5);
+
+        SendFrame(receiver, 1, small, 64);
+        var first = receiver.TakeLatestFrame()!.Data;
+        receiver.RecycleBuffer(first);
+
+        SendFrame(receiver, 2, large, 64);
+        var second = receiver.TakeLatestFrame()!;
+
+        Assert.That(second.Data, Is.EqualTo(large));
+        Assert.That(second.Data, Is.Not.SameAs(first));
+    }
+
+    [Test]
+    public void RecycleBuffer_ManyMoreThanAreNeeded_KeepsOnlyAFew()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport()) { KeepLatestFrameOnly = true };
+        var returned = Enumerable.Range(0, 50).Select(_ => new byte[300]).ToList();
+        foreach (var buffer in returned)
+            receiver.RecycleBuffer(buffer);
+
+        // Take every frame so nothing but the recycled buffers can be reused.
+        var reused = 0;
+        for (var i = 0; i < 50; i++)
+        {
+            SendFrame(receiver, (ushort)(i + 1), Pattern(300, i), 64);
+            var data = receiver.TakeLatestFrame()!.Data;
+            if (returned.Any(buffer => ReferenceEquals(buffer, data)))
+                reused++;
+        }
+
+        Assert.That(reused, Is.InRange(1, 10));
+    }
+
+    [Test]
+    public void RecycleBuffer_Null_Throws()
+    {
+        using var receiver = new GvspReceiver(new Tests.GigEVision.Gvcp.FakeUdpTransport());
+
+        Assert.That(() => receiver.RecycleBuffer(null!), Throws.ArgumentNullException);
+    }
+
     [Test]
     public void ProcessPacket_UnknownPixelFormat_JoinsChunksInPacketOrder()
     {
