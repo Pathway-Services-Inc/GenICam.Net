@@ -590,13 +590,107 @@ public class NodeMapParserTests
             </RegisterDescription>
             """;
         var port = new ParserTestPort();
-        port.Data[0x2000] = new byte[] { 0, 0, 0, 8 };
+        // Bit 3 of a big-endian register is the fourth bit from the top.
+        port.Data[0x2000] = new byte[] { 0x10, 0, 0, 0 };
 
         var nodeMap = NodeMapParser.Parse(xml);
         nodeMap.Connect(port);
         var locked = (IInteger)nodeMap.GetNode("Locked")!;
 
         Assert.That(locked.Value, Is.EqualTo(1));
+    }
+
+    private static IInteger ParseMaskedField(string fieldXml, string endianness, byte[] register, out ParserTestPort port)
+    {
+        var xml = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <RegisterDescription ModelName="Test" VendorName="Test">
+                <MaskedIntReg Name="Field">
+                    <Address>0x0D04</Address>
+                    <Length>4</Length>
+                    <AccessMode>RW</AccessMode>
+                    {fieldXml}
+                    <Sign>Unsigned</Sign>
+                    <Endianess>{endianness}</Endianess>
+                </MaskedIntReg>
+            </RegisterDescription>
+            """;
+        port = new ParserTestPort();
+        port.Data[0x0D04] = register;
+
+        var nodeMap = NodeMapParser.Parse(xml);
+        nodeMap.Connect(port);
+        return (IInteger)nodeMap.GetNode("Field")!;
+    }
+
+    // The GigE Vision stream packet size register: the size is the low 16 bits and
+    // the device description writes that as LSB 31, MSB 16, because GenApi numbers
+    // the bits of a big-endian register from the most significant end.
+    [Test]
+    public void Parse_BigEndianMaskedIntRegWithLsbAboveMsb_ReadsTheFieldFromTheLowBits()
+    {
+        var size = ParseMaskedField("<LSB>31</LSB><MSB>16</MSB>", "BigEndian", new byte[] { 0xC0, 0x00, 0x23, 0x28 }, out _);
+
+        Assert.That(size.Value, Is.EqualTo(9000));
+    }
+
+    [Test]
+    public void Parse_BigEndianMaskedIntRegInTheHighBits_ReadsTheField()
+    {
+        var flags = ParseMaskedField("<LSB>3</LSB><MSB>0</MSB>", "BigEndian", new byte[] { 0xC0, 0x00, 0x23, 0x28 }, out _);
+
+        Assert.That(flags.Value, Is.EqualTo(0xC));
+    }
+
+    [Test]
+    public void Parse_BigEndianMaskedIntRegWithBit_CountsBitsFromTheMostSignificantEnd()
+    {
+        var doNotFragment = ParseMaskedField("<Bit>1</Bit>", "BigEndian", new byte[] { 0x40, 0x00, 0x23, 0x28 }, out _);
+        var other = ParseMaskedField("<Bit>2</Bit>", "BigEndian", new byte[] { 0x40, 0x00, 0x23, 0x28 }, out _);
+
+        Assert.That(doNotFragment.Value, Is.EqualTo(1));
+        Assert.That(other.Value, Is.EqualTo(0));
+    }
+
+    [Test]
+    public void Parse_LittleEndianMaskedIntReg_CountsBitsFromTheLeastSignificantEnd()
+    {
+        var field = ParseMaskedField("<LSB>0</LSB><MSB>15</MSB>", "LittleEndian", new byte[] { 0x28, 0x23, 0x00, 0xC0 }, out _);
+        var bit = ParseMaskedField("<Bit>3</Bit>", "LittleEndian", new byte[] { 0x08, 0x00, 0x00, 0x00 }, out _);
+
+        Assert.That(field.Value, Is.EqualTo(9000));
+        Assert.That(bit.Value, Is.EqualTo(1));
+    }
+
+    // Setting the packet size must not clear the flags that share its register.
+    [Test]
+    public void SetValue_BigEndianMaskedIntReg_ChangesOnlyTheFieldsOwnBits()
+    {
+        var size = ParseMaskedField("<LSB>31</LSB><MSB>16</MSB>", "BigEndian", new byte[] { 0x40, 0x00, 0x05, 0xDC }, out var port);
+
+        size.Value = 9000;
+
+        Assert.That(port.Data[0x0D04], Is.EqualTo(new byte[] { 0x40, 0x00, 0x23, 0x28 }));
+        Assert.That(size.Value, Is.EqualTo(9000));
+    }
+
+    [Test]
+    public void SetValue_LittleEndianMaskedIntRegBit_ChangesOnlyThatBit()
+    {
+        var bit = ParseMaskedField("<Bit>3</Bit>", "LittleEndian", new byte[] { 0x81, 0x00, 0x00, 0x7F }, out var port);
+
+        bit.Value = 1;
+
+        Assert.That(port.Data[0x0D04], Is.EqualTo(new byte[] { 0x89, 0x00, 0x00, 0x7F }));
+    }
+
+    [Test]
+    public void SetValue_MaskedIntRegValueTooLargeForTheField_ThrowsAndLeavesTheRegister()
+    {
+        var size = ParseMaskedField("<LSB>31</LSB><MSB>16</MSB>", "BigEndian", new byte[] { 0x40, 0x00, 0x05, 0xDC }, out var port);
+
+        Assert.That(() => size.Value = 70000, Throws.InstanceOf<ArgumentOutOfRangeException>());
+        Assert.That(port.Data[0x0D04], Is.EqualTo(new byte[] { 0x40, 0x00, 0x05, 0xDC }));
     }
 
     private class ParserTestPort : IPort

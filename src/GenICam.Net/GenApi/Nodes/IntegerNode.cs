@@ -157,6 +157,12 @@ public class IntegerNode : ValueNode, IInteger
 
     private void WriteToRegister(long value)
     {
+        if (TryGetField(out var shift, out var width))
+        {
+            WriteField(value, shift, width);
+            return;
+        }
+
         var data = new byte[RegisterLength];
         if (Sign == Sign.Unsigned)
         {
@@ -227,20 +233,92 @@ public class IntegerNode : ValueNode, IInteger
 
     private long ApplyMask(long value)
     {
+        if (!TryGetField(out var shift, out var width))
+            return value;
+
+        var mask = width >= 63 ? long.MaxValue : (1L << width) - 1;
+        return (value >> shift) & mask;
+    }
+
+    /// <summary>
+    /// Works out which bits of the register a MaskedIntReg covers, as a shift from
+    /// the least significant bit of the register's value and a width in bits.
+    /// Returns false for a node that covers the whole register.
+    /// </summary>
+    /// <remarks>
+    /// GenApi numbers the bits of a big-endian register from the most significant
+    /// end: bit 0 is the top bit, so a 16-bit field in the low half of a 4-byte
+    /// register is written LSB 31, MSB 16 (as the GigE Vision bootstrap registers
+    /// are). A little-endian register numbers its bits from the least significant
+    /// end, LSB 0, MSB 15 for the same field.
+    /// </remarks>
+    private bool TryGetField(out int shift, out int width)
+    {
+        shift = 0;
+        width = 0;
+
+        int low, high;
         if (Bit.HasValue)
-            return (value >> Bit.Value) & 1;
-
-        if (Lsb.HasValue && Msb.HasValue)
+            low = high = Bit.Value;
+        else if (Lsb.HasValue && Msb.HasValue)
         {
-            var width = Msb.Value - Lsb.Value + 1;
-            if (width <= 0)
-                throw new InvalidOperationException($"MaskedIntReg '{Name}' has an invalid bit range.");
+            low = Lsb.Value;
+            high = Msb.Value;
+        }
+        else
+            return false;
 
-            var mask = width >= 63 ? long.MaxValue : (1L << width) - 1;
-            return (value >> Lsb.Value) & mask;
+        var registerBits = checked((int)RegisterLength * 8);
+        if (Endianness == Endianness.BigEndian)
+        {
+            low = registerBits - 1 - low;
+            high = registerBits - 1 - high;
         }
 
-        return value;
+        // Some device descriptions give the two ends the other way round.
+        if (low > high)
+            (low, high) = (high, low);
+
+        if (low < 0 || high >= registerBits)
+            throw new InvalidOperationException($"MaskedIntReg '{Name}' has a bit range outside its {registerBits}-bit register.");
+
+        shift = low;
+        width = high - low + 1;
+        return true;
+    }
+
+    // Writes a MaskedIntReg: only the node's own bits change, the rest of the
+    // register keeps what the device holds.
+    private void WriteField(long value, int shift, int width)
+    {
+        var mask = width >= 64 ? ulong.MaxValue : (1UL << width) - 1;
+        if (value < 0 || (ulong)value > mask)
+            throw new ArgumentOutOfRangeException(nameof(value), value, $"MaskedIntReg '{Name}' holds {width} bit(s).");
+
+        var address = GetRegisterAddress();
+        var bigEndian = Endianness == Endianness.BigEndian;
+
+        // A write-only register cannot be read back; its other bits are written as 0.
+        ulong raw = 0;
+        if (AccessMode != AccessMode.WO)
+        {
+            var current = Port!.Read(address, RegisterLength);
+            for (var i = 0; i < current.Length; i++)
+                raw = (raw << 8) | current[bigEndian ? i : current.Length - 1 - i];
+        }
+
+        raw = (raw & ~(mask << shift)) | ((ulong)value << shift);
+
+        var data = new byte[RegisterLength];
+        for (var i = 0; i < data.Length; i++)
+        {
+            data[bigEndian ? data.Length - 1 - i : i] = (byte)raw;
+            raw >>= 8;
+        }
+
+        Port!.Write(address, data);
+        _value = value;
+        _registerCacheDirty = false;
     }
 
     private static long CheckedUInt64ToInt64(ulong value)
